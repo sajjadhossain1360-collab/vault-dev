@@ -1,0 +1,380 @@
+name: Build Vault APKs
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  KEYSTORE_PASSWORD: vault-signing-key-2026
+
+jobs:
+  keystore:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Create the signing key (only the very first time)
+        run: |
+          if [ -f vault.p12 ]; then
+            echo "Signing key already exists, using it."
+          else
+            keytool -genkeypair -keystore vault.p12 -storetype PKCS12 -alias vault -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Vault" -storepass:env KEYSTORE_PASSWORD -keypass:env KEYSTORE_PASSWORD
+            git config user.name "github-actions"
+            git config user.email "github-actions@users.noreply.github.com"
+            git add vault.p12
+            git commit -m "Add the app signing key"
+            git push
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keystore
+          path: vault.p12
+  build:
+    needs: keystore
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: dev
+            appId: com.myvault.dev
+            appName: Vault Dev
+          - variant: view
+            appId: com.myvault.view
+            appName: Vault View
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Create the Android project
+        run: |
+          mkdir app && cd app
+          npm init -y
+          npm i @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/filesystem@6 @capacitor/share@6
+          mkdir www
+          cp ../vault-${{ matrix.variant }}.html www/index.html
+          npx cap init "${{ matrix.appName }}" "${{ matrix.appId }}" --web-dir www
+          npx cap add android
+          npx cap sync android
+
+      - name: Put the Vault logo on the app
+        run: |
+          cd app
+          npm i sharp
+          cp ../logo.png logo.png
+          cat > make-icons.js <<'ICONEOF'
+          const sharp = require('sharp'), fs = require('fs'), path = require('path');
+          const res = process.argv[2], logo = process.argv[3];
+          const dens = { mdpi: 1, hdpi: 1.5, xhdpi: 2, xxhdpi: 3, xxxhdpi: 4 };
+          (async () => {
+            for (const [d, m] of Object.entries(dens)) {
+              const dir = path.join(res, 'mipmap-' + d);
+              fs.mkdirSync(dir, { recursive: true });
+              const fg = Math.round(108 * m), leg = Math.round(48 * m), big = Math.round(leg * 1.35), off = Math.round((big - leg) / 2);
+              // adaptive foreground (transparent, logo inside the safe zone)
+              await sharp(logo).resize(fg, fg).png().toFile(path.join(dir, 'ic_launcher_foreground.png'));
+              // legacy square icon: logo larger, on white
+              const lg = await sharp(logo).resize(big, big).extract({ left: off, top: off, width: leg, height: leg }).png().toBuffer();
+              const square = await sharp({ create: { width: leg, height: leg, channels: 4, background: '#ffffff' } }).composite([{ input: lg }]).png().toBuffer();
+              await sharp(square).toFile(path.join(dir, 'ic_launcher.png'));
+              const mask = Buffer.from('<svg width="' + leg + '" height="' + leg + '"><circle cx="' + leg / 2 + '" cy="' + leg / 2 + '" r="' + leg / 2 + '"/></svg>');
+              await sharp(square).composite([{ input: mask, blend: 'dest-in' }]).png().toFile(path.join(dir, 'ic_launcher_round.png'));
+            }
+            const any = path.join(res, 'mipmap-anydpi-v26');
+            fs.mkdirSync(any, { recursive: true });
+            const xml = '<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n    <background android:drawable="@color/vault_icon_bg"/>\n    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>\n</adaptive-icon>\n';
+            fs.writeFileSync(path.join(any, 'ic_launcher.xml'), xml);
+            fs.writeFileSync(path.join(any, 'ic_launcher_round.xml'), xml);
+            const vals = path.join(res, 'values');
+            fs.mkdirSync(vals, { recursive: true });
+            fs.writeFileSync(path.join(vals, 'vault_icon_bg.xml'), '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="vault_icon_bg">#FFFFFF</color>\n</resources>\n');
+            console.log('icons written');
+          })();
+          ICONEOF
+          node make-icons.js android/app/src/main/res logo.png
+
+      - name: Add direct saving to the Downloads folder
+        run: |
+          APPPATH=$(echo "${{ matrix.appId }}" | tr . /)
+          cat > app/android/app/src/main/java/$APPPATH/MainActivity.java <<'JAVAEOF'
+          package __APPID__;
+
+          import android.app.Activity;
+          import android.content.ContentValues;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.provider.DocumentsContract;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.webkit.JavascriptInterface;
+          import com.getcapacitor.BridgeActivity;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.io.RandomAccessFile;
+          import java.util.ArrayList;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          public class MainActivity extends BridgeActivity {
+            private OutputStream out;
+            private Uri uri;
+            private String rel = "";
+
+            @Override
+            public void onCreate(Bundle savedInstanceState) {
+              super.onCreate(savedInstanceState);
+              getBridge().getWebView().addJavascriptInterface(new Saver(), "VaultSaver");
+            }
+
+              private static final int PICK_TREE = 7421;
+
+            private void js(final String code) {
+              runOnUiThread(new Runnable() {
+                public void run() {
+                  getBridge().getWebView().evaluateJavascript(code, null);
+                }
+              });
+            }
+
+            private void deleteDir(File f) {
+              File[] kids = f.listFiles();
+              if (kids != null) for (File k : kids) deleteDir(k);
+              f.delete();
+            }
+
+            @Override
+            public void onActivityResult(int requestCode, int resultCode, Intent data) {
+              super.onActivityResult(requestCode, resultCode, data);
+              if (requestCode != PICK_TREE) return;
+              if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
+                js("window.__folderPicked(" + JSONObject.quote("{\"cancel\":true}") + ")");
+                return;
+              }
+              final Uri tree = data.getData();
+              new Thread(new Runnable() {
+                public void run() {
+                  readTree(tree);
+                }
+              }).start();
+            }
+
+            private String nameOf(Uri tree, String docId) {
+              Cursor c = getContentResolver().query(DocumentsContract.buildDocumentUriUsingTree(tree, docId), new String[] {DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null);
+              try {
+                if (c != null && c.moveToFirst()) return c.getString(0);
+              } finally {
+                if (c != null) c.close();
+              }
+              return "Folder";
+            }
+
+            private void walk(Uri tree, String docId, String path, ArrayList<String[]> out) {
+              Uri kids = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
+              Cursor c = getContentResolver().query(kids, new String[] {DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE}, null, null, null);
+              if (c == null) return;
+              ArrayList<String[]> dirs = new ArrayList<String[]>();
+              try {
+                while (c.moveToNext()) {
+                  String id = c.getString(0), name = c.getString(1), mime = c.getString(2);
+                  if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) dirs.add(new String[] {id, name});
+                  else out.add(new String[] {path, name, id, mime});
+                }
+              } finally {
+                c.close();
+              }
+              for (String[] d : dirs) walk(tree, d[0], path + "/" + d[1], out);
+            }
+
+            private void readTree(Uri tree) {
+              try {
+                File dir = new File(getCacheDir(), "pick");
+                deleteDir(dir);
+                dir.mkdirs();
+                String rootId = DocumentsContract.getTreeDocumentId(tree);
+                ArrayList<String[]> found = new ArrayList<String[]>();
+                walk(tree, rootId, nameOf(tree, rootId), found);
+                JSONArray arr = new JSONArray();
+                for (int i = 0; i < found.size(); i++) {
+                  String[] f = found.get(i);
+                  js("window.__folderProgress&&window.__folderProgress(" + (i + 1) + "," + found.size() + ")");
+                  InputStream in = getContentResolver().openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, f[2]));
+                  File target = new File(dir, String.valueOf(i));
+                  FileOutputStream o = new FileOutputStream(target);
+                  byte[] buf = new byte[65536];
+                  int n;
+                  while ((n = in.read(buf)) > 0) o.write(buf, 0, n);
+                  o.close();
+                  in.close();
+                  JSONObject j = new JSONObject();
+                  j.put("i", i);
+                  j.put("path", f[0]);
+                  j.put("name", f[1]);
+                  j.put("t", f[3]);
+                  j.put("s", target.length());
+                  arr.put(j);
+                }
+                JSONObject res = new JSONObject();
+                res.put("files", arr);
+                js("window.__folderPicked(" + JSONObject.quote(res.toString()) + ")");
+              } catch (Exception e) {
+                String m = String.valueOf(e.getMessage()).replace("\"", "'");
+                js("window.__folderPicked(" + JSONObject.quote("{\"error\":\"Could not read the folder: " + m + "\"}") + ")");
+              }
+            }
+
+          private class Saver {
+              @JavascriptInterface
+              public void pickFolder() {
+                runOnUiThread(new Runnable() {
+                  public void run() {
+                    startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_TREE);
+                  }
+                });
+              }
+
+              @JavascriptInterface
+              public String readPart(int idx, double offset, int len) {
+                try {
+                  RandomAccessFile r = new RandomAccessFile(new File(getCacheDir(), "pick/" + idx), "r");
+                  r.seek((long) offset);
+                  byte[] b = new byte[len];
+                  r.readFully(b);
+                  r.close();
+                  return Base64.encodeToString(b, Base64.NO_WRAP);
+                } catch (Exception e) {
+                  return "";
+                }
+              }
+
+              @JavascriptInterface
+              public void cleanup() {
+                deleteDir(new File(getCacheDir(), "pick"));
+              }
+
+              @JavascriptInterface
+              public String begin(String name, String mime, String post) {
+                try {
+                  abort();
+                  if (Build.VERSION.SDK_INT < 29) return "unsupported";
+                  ContentValues v = new ContentValues();
+                  v.put(MediaStore.Downloads.DISPLAY_NAME, name);
+                  v.put(MediaStore.Downloads.MIME_TYPE, (mime == null || mime.isEmpty()) ? "application/octet-stream" : mime);
+                  String sub = (post == null ? "" : post).replaceAll("[\\\\/:*?\"<>|]", "_").trim();
+                  while (sub.startsWith(".")) sub = sub.substring(1);
+                  if (sub.isEmpty()) sub = "Untitled post";
+                  rel = Environment.DIRECTORY_DOWNLOADS + "/repo/vault/" + sub;
+                  v.put(MediaStore.Downloads.RELATIVE_PATH, rel);
+                  v.put(MediaStore.Downloads.IS_PENDING, 1);
+                  uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                  if (uri == null) return "error";
+                  out = getContentResolver().openOutputStream(uri);
+                  return out == null ? "error" : "ok";
+                } catch (Exception e) {
+                  return "error";
+                }
+              }
+
+              @JavascriptInterface
+              public boolean write(String b64) {
+                try {
+                  out.write(Base64.decode(b64, Base64.DEFAULT));
+                  return true;
+                } catch (Exception e) {
+                  return false;
+                }
+              }
+
+              @JavascriptInterface
+              public String end() {
+                try {
+                  out.close();
+                  out = null;
+                  ContentValues v = new ContentValues();
+                  v.put(MediaStore.Downloads.IS_PENDING, 0);
+                  getContentResolver().update(uri, v, null, null);
+                  uri = null;
+                  return rel;
+                } catch (Exception e) {
+                  return "";
+                }
+              }
+
+              @JavascriptInterface
+              public void abort() {
+                try {
+                  if (out != null) out.close();
+                  if (uri != null) getContentResolver().delete(uri, null, null);
+                } catch (Exception e) {
+                }
+                out = null;
+                uri = null;
+              }
+            }
+          }
+          JAVAEOF
+          sed -i "s/__APPID__/${{ matrix.appId }}/" app/android/app/src/main/java/$APPPATH/MainActivity.java
+
+      - name: Number the version so each build can update the last one
+        run: |
+          sed -i "s/versionCode 1/versionCode ${{ github.run_number }}/; s/versionName \"1.0\"/versionName \"1.${{ github.run_number }}\"/" app/android/app/build.gradle
+          grep -n "versionCode\|versionName" app/android/app/build.gradle
+
+      - name: Build the APK
+        working-directory: app/android
+        run: ./gradlew assembleDebug --no-daemon
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: keystore
+
+      - name: Sign the APK with your key
+        run: |
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          $BT/apksigner sign --ks vault.p12 --ks-key-alias vault --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEYSTORE_PASSWORD --out vault-${{ matrix.variant }}.apk app/android/app/build/outputs/apk/debug/app-debug.apk
+          $BT/apksigner verify --print-certs vault-${{ matrix.variant }}.apk | grep -i "SHA-256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vault-${{ matrix.variant }}-apk
+          path: vault-${{ matrix.variant }}.apk
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: apks
+          merge-multiple: true
+      - name: Publish to the "latest" release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest APKs
+          files: apks/*.apk
