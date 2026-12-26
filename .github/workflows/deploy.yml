@@ -3,11 +3,32 @@ name: Deploy to Vercel
 on:
   push:
     branches: [main]
-  workflow_dispatch:
 
 jobs:
-  deploy:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      dev: ${{ steps.f.outputs.dev }}
+      view: ${{ steps.f.outputs.view }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: f
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            dev: 'vault-dev.html'
+            view: 'vault-view.html'
+
+  deploy-dev:
+    needs: changes
+    if: needs.changes.outputs.dev == 'true'
     runs-on: ubuntu-latest
     steps:
-      - name: Trigger Vercel deploy hook
-        run: curl -fsS -X POST "${{ secrets.VERCEL_DEPLOY_HOOK }}"
+      - run: curl -fsS -X POST "${{ secrets.HOOK_VAULT_DEV }}"
+
+  deploy-view:
+    needs: changes
+    if: needs.changes.outputs.view == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: curl -fsS -X POST "${{ secrets.HOOK_VAULT_VIEW }}"
